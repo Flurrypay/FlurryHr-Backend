@@ -441,6 +441,8 @@ model TaskEvent {
  organization Organization @relation(fields:[organizationId],references:[id])
  taskId String
  actorId String
+ actorRole String?
+ actorName String?
  status String
  note String
  createdAt DateTime @default(now())

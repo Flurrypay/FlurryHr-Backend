@@ -38,6 +38,15 @@ const employeeInclude = {
   schedule: true,
   manager: { select: { id: true, firstName: true, lastName: true } },
 };
+function taskEventAuthor(actor: Actor) {
+  return {
+    actorId: actor.id,
+    actorRole: actor.role,
+    actorName: actor.employee
+      ? `${actor.employee.firstName} ${actor.employee.lastName}`.trim() || null
+      : null,
+  };
+}
 export const onboardingTitles = [
   "Contract signed",
   "Personal information verified",
@@ -1222,7 +1231,7 @@ export class HrController {
       await tx.taskEvent.create({
         data: {
           taskId: task.id,
-          actorId: req.actor.id,
+          ...taskEventAuthor(req.actor),
           status: task.status,
           note: "Task assigned",
         },
@@ -1253,7 +1262,7 @@ export class HrController {
       await tx.taskEvent.create({
         data: {
           taskId: id,
-          actorId: req.actor.id,
+          ...taskEventAuthor(req.actor),
           status: dto.status,
           note: "Status updated",
         },
@@ -1283,7 +1292,7 @@ export class HrController {
       }))
     )
       throw new NotFoundException();
-    return paged(
+    const history = await paged(
       this.db.taskEvent,
       {
         where: { taskId: id },
@@ -1291,6 +1300,43 @@ export class HrController {
       },
       q,
     );
+    const legacyActorIds = [
+      ...new Set(
+        history.items
+          .filter((event) => !event.actorRole)
+          .map((event) => event.actorId),
+      ),
+    ];
+    const organizationId = companyId(req.actor);
+    const memberships = legacyActorIds.length
+      ? await this.db.membership.findMany({
+          where: { organizationId, userId: { in: legacyActorIds } },
+          select: {
+            userId: true,
+            role: true,
+            employee: {
+              select: { organizationId: true, firstName: true, lastName: true },
+            },
+          },
+        })
+      : [];
+    const authors = new Map(memberships.map((member) => [member.userId, member]));
+    return {
+      ...history,
+      items: history.items.map((event) => {
+        if (event.actorRole) return event;
+        const member = authors.get(event.actorId);
+        const employee = member?.employee;
+        return {
+          ...event,
+          actorRole: member?.role ?? null,
+          actorName:
+            employee && employee.organizationId === organizationId
+              ? `${employee.firstName} ${employee.lastName}`.trim() || null
+              : null,
+        };
+      }),
+    };
   }
   @Post("tasks/:id/notes") async taskNote(
     @Req() req: AuthRequest,
@@ -1305,7 +1351,7 @@ export class HrController {
       const event = await tx.taskEvent.create({
         data: {
           taskId: id,
-          actorId: req.actor.id,
+          ...taskEventAuthor(req.actor),
           status: task.status,
           note: dto.note,
         },
