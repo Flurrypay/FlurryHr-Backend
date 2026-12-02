@@ -35,6 +35,7 @@ export const tenantModels = new Set([
   "Invitation",
   "FaceEnrollment",
   "FaceCheck",
+  "WorkLocationRequest",
 ]);
 @Injectable()
 export class Db implements OnModuleInit, OnModuleDestroy {
@@ -119,6 +120,9 @@ export class Db implements OnModuleInit, OnModuleDestroy {
   }
   get attendance() {
     return this.tenant.attendance;
+  }
+  get workLocationRequest() {
+    return this.tenant.workLocationRequest;
   }
   get correction() {
     return this.tenant.correction;

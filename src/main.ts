@@ -36,6 +36,7 @@ import { ResourcesController } from "./resources";
 import { MailWorker } from "./mail";
 import { json } from "express";
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { HealthController } from "./health";
 @Catch()
 class Errors implements ExceptionFilter {
@@ -97,6 +98,15 @@ class Errors implements ExceptionFilter {
 class AppModule {}
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { bodyParser: false });
+  const trustedProxies = process.env.TRUSTED_PROXY_IPS?.trim();
+  if (trustedProxies) {
+    const addresses = trustedProxies.split(",").map((ip) => ip.trim());
+    if (addresses.some((ip) => !isIP(ip)))
+      throw new Error(
+        "TRUSTED_PROXY_IPS must contain literal proxy IP addresses",
+      );
+    app.getHttpAdapter().getInstance().set("trust proxy", addresses);
+  }
   app.setGlobalPrefix("api");
   app.use(helmet());
   if (

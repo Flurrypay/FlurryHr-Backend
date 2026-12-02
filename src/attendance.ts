@@ -18,6 +18,7 @@ import {
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { DateTime } from "luxon";
+import { isIP } from "node:net";
 import { Db } from "./db";
 import { AttendanceCalculation } from "./attendance-calculation";
 import { WorkSchedule } from "./domain";
@@ -36,7 +37,24 @@ import {
   AttendancePositionDto,
   verifyPosition,
   locationValue,
+  WorkLocationDto,
 } from "./work-location";
+
+function attendanceEvidence(
+  req: AuthRequest,
+  position: AttendancePositionDto,
+  approvedAddress: string,
+) {
+  const ip = req.ip ?? req.socket?.remoteAddress;
+  return {
+    ip: ip && isIP(ip) ? ip : null,
+    userAgent: req.headers?.["user-agent"]?.slice(0, 512) || null,
+    latitude: position.latitude,
+    longitude: position.longitude,
+    approvedAddress,
+  };
+}
+
 @Controller("attendance")
 @UseGuards(AuthGuard)
 export class AttendanceController {
@@ -116,7 +134,7 @@ export class AttendanceController {
       if (employee.status !== "Active")
         throw new ForbiddenException("Your employee record is inactive");
       const now = new Date();
-      const verification = await this.verifyLocation(
+      const { verification, approvedAddress } = await this.verifyLocation(
         tx,
         req.actor,
         employee,
@@ -175,6 +193,7 @@ export class AttendanceController {
           actorId: req.actor.id,
           action: "attendance.clock_in",
           entityId: session.id,
+          details: attendanceEvidence(req, position, approvedAddress),
         },
       });
       return session;
@@ -203,7 +222,7 @@ export class AttendanceController {
       if (employee.status !== "Active")
         throw new ForbiddenException("Your employee record is inactive");
       const now = new Date();
-      const verification = await this.verifyLocation(
+      const { verification, approvedAddress } = await this.verifyLocation(
         tx,
         req.actor,
         employee,
@@ -233,6 +252,7 @@ export class AttendanceController {
           actorId: req.actor.id,
           action: "attendance.clock_out",
           entityId: id,
+          details: attendanceEvidence(req, position, approvedAddress),
         },
       });
       return updated;
@@ -252,13 +272,192 @@ export class AttendanceController {
     if (organization.status !== "Active")
       throw new ForbiddenException("Your company workspace is unavailable");
     const remote = employee.workArrangement === "Remote";
-    return verifyPosition(
-      position,
+    const target = locationValue(
       remote ? employee.remoteWorkLocation : organization.attendanceLocation,
+    );
+    const verification = verifyPosition(
+      position,
+      target,
       remote ? "Remote" : "Company",
       now.getTime(),
     );
+    return { verification, approvedAddress: target?.address ?? "" };
   }
+
+  @Get(":id/evidence")
+  async evidence(@Req() req: AuthRequest, @Param("id") id: string) {
+    permit(req.actor, ADMIN);
+    const attendance = await this.db.attendance.findUniqueOrThrow({
+      where: { id },
+      select: { clockIn: true, clockOut: true, locationVerification: true },
+    });
+    const events = await this.db.audit.findMany({
+      where: {
+        entityId: id,
+        action: { in: ["attendance.clock_in", "attendance.clock_out"] },
+      },
+      select: { action: true, details: true, createdAt: true },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: 2,
+    });
+    return {
+      ...attendance,
+      clockInEvent:
+        events.find((event) => event.action === "attendance.clock_in") ?? null,
+      clockOutEvent:
+        events.find((event) => event.action === "attendance.clock_out") ?? null,
+    };
+  }
+
+  @Get("work-location-requests/mine")
+  async myWorkLocationRequest(@Req() req: AuthRequest) {
+    const request = await this.db.workLocationRequest.findFirst({
+      where: { employeeId: ownEmployee(req.actor) },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    });
+    return { request };
+  }
+
+  @Post("work-location-requests")
+  async requestWorkLocation(
+    @Req() req: AuthRequest,
+    @Body() dto: WorkLocationDto,
+  ) {
+    const employeeId = ownEmployee(req.actor);
+    const organizationId = companyId(req.actor);
+    const location = locationValue(dto);
+    if (!location)
+      throw new BadRequestException("Provide a valid address and coordinates");
+    return this.db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${employeeId} AND "organizationId" = ${organizationId} FOR UPDATE`;
+      const employee = await tx.employee.findUniqueOrThrow({
+        where: { id: employeeId },
+      });
+      if (
+        employee.status !== "Active" ||
+        employee.workArrangement !== "Remote" ||
+        ADMIN.includes(req.actor.role)
+      )
+        throw new ForbiddenException(
+          "Only active remote staff can request a work location",
+        );
+      if (
+        await tx.workLocationRequest.findFirst({
+          where: { employeeId, status: "Pending" },
+        })
+      )
+        throw new BadRequestException(
+          "You already have a location request awaiting HR review",
+        );
+      const request = await tx.workLocationRequest.create({
+        data: {
+          employeeId,
+          location: {
+            address: location.address.trim(),
+            latitude: location.latitude,
+            longitude: location.longitude,
+          },
+        },
+      });
+      await tx.audit.create({
+        data: {
+          actorId: req.actor.id,
+          action: "attendance.work_location_requested",
+          entityId: request.id,
+        },
+      });
+      return request;
+    });
+  }
+
+  @Get("work-location-requests")
+  workLocationRequests(
+    @Req() req: AuthRequest,
+    @Query() q: Record<string, string>,
+  ) {
+    permit(req.actor, ADMIN);
+    return paged(
+      this.db.workLocationRequest,
+      {
+        where: { status: "Pending" },
+        include: {
+          employee: {
+            select: {
+              firstName: true,
+              lastName: true,
+              workArrangement: true,
+              status: true,
+            },
+          },
+        },
+        orderBy: { createdAt: "asc" },
+      },
+      q,
+    );
+  }
+
+  @Patch("work-location-requests/:id")
+  async reviewWorkLocation(
+    @Req() req: AuthRequest,
+    @Param("id") id: string,
+    @Body() dto: DecisionDto,
+  ) {
+    permit(req.actor, ADMIN);
+    return this.db.$transaction(async (tx) => {
+      const request = await tx.workLocationRequest.findUniqueOrThrow({
+        where: { id },
+      });
+      await tx.$queryRaw`SELECT id FROM "Employee" WHERE id = ${request.employeeId} AND "organizationId" = ${companyId(req.actor)} FOR UPDATE`;
+      if (dto.status === "Approved") {
+        const employee = await tx.employee.findUniqueOrThrow({
+          where: { id: request.employeeId },
+        });
+        const location = locationValue(request.location);
+        if (
+          !location ||
+          employee.status !== "Active" ||
+          employee.workArrangement !== "Remote"
+        )
+          throw new BadRequestException(
+            "Approving a location requires an active remote employee and a valid work location",
+          );
+        await tx.employee.update({
+          where: { id: employee.id },
+          data: { remoteWorkLocation: location },
+        });
+      }
+      const result = await tx.workLocationRequest.updateMany({
+        where: { id, status: "Pending" },
+        data: {
+          status: dto.status,
+          comment: dto.comment.trim(),
+          reviewedBy: req.actor.id,
+          reviewedAt: new Date(),
+        },
+      });
+      if (result.count !== 1)
+        throw new BadRequestException(
+          "This location request has already been reviewed",
+        );
+      await tx.audit.create({
+        data: {
+          actorId: req.actor.id,
+          action: "attendance.work_location_reviewed",
+          entityId: id,
+          details: { status: dto.status },
+        },
+      });
+      await notifyEmployee(
+        tx,
+        companyId(req.actor),
+        request.employeeId,
+        "Work location request reviewed",
+        `HR has ${dto.status.toLowerCase()} your work location request.`,
+      );
+      return { ok: true };
+    });
+  }
+
   @Get("summary")
   async summary(@Req() req: AuthRequest, @Query() q: Record<string, string>) {
     permit(req.actor, PEOPLE);

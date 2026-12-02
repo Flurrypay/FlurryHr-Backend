@@ -85,6 +85,7 @@ export class DashboardController {
         }),
         this.db.audit.findMany({
           where: ADMIN.includes(actor.role) ? {} : { actorId: actor.id },
+          omit: { details: true },
           orderBy: { createdAt: "desc" },
           take: 5,
         }),

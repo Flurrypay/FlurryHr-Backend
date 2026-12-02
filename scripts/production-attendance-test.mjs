@@ -90,6 +90,146 @@ try {
   async function summary(e, date = "2026-11-18") {
     return (await calculation.page(actor, { date, employee: e.id })).items[0];
   }
+  const remote = await employee("Remote location");
+  await sys.employee.update({
+    where: { id: remote.id },
+    data: { workArrangement: "Remote" },
+  });
+  const attendanceController = new AttendanceController(db, calculation);
+  const remoteRequest = {
+    actor: { ...actor, id: randomUUID(), role: "EMPLOYEE", employee: remote },
+    header: () => undefined,
+    ip: "192.0.2.10",
+    headers: { "user-agent": "Attendance regression browser" },
+  };
+  const workLocation = {
+    address: "22 Example Road",
+    latitude: 6.5244,
+    longitude: 3.3792,
+  };
+  const remotePosition = () => ({
+    latitude: workLocation.latitude,
+    longitude: workLocation.longitude,
+    accuracy: 12,
+    capturedAt: Date.now(),
+  });
+  const evidenceId = await tenantContext.run(
+    { organizationId: org },
+    async () => {
+      const controller = attendanceController;
+      const admin = { actor };
+      check(await controller.myWorkLocationRequest(remoteRequest), {
+        request: null,
+      });
+      const proposals = await Promise.allSettled([
+        controller.requestWorkLocation(remoteRequest, workLocation),
+        controller.requestWorkLocation(remoteRequest, workLocation),
+      ]);
+      const submitted = proposals.find(
+        (result) => result.status === "fulfilled",
+      ).value;
+      check(
+        proposals.filter((result) => result.status === "fulfilled").length,
+        1,
+      );
+      check(
+        (await controller.workLocationRequests(admin, {})).items[0].id,
+        submitted.id,
+      );
+      assert.throws(() => controller.workLocationRequests(remoteRequest, {}));
+      await assert.rejects(
+        () => controller.clockIn(remoteRequest, remotePosition()),
+        /configure your approved remote/,
+      );
+      await controller.reviewWorkLocation(admin, submitted.id, {
+        status: "Rejected",
+        comment: "Confirm the address",
+      });
+      check(
+        (await controller.myWorkLocationRequest(remoteRequest)).request.status,
+        "Rejected",
+      );
+      check(
+        (await db.employee.findUniqueOrThrow({ where: { id: remote.id } }))
+          .remoteWorkLocation,
+        null,
+      );
+      const next = await controller.requestWorkLocation(
+        remoteRequest,
+        workLocation,
+      );
+      await assert.rejects(() =>
+        controller.reviewWorkLocation(remoteRequest, next.id, {
+          status: "Approved",
+          comment: "Approved",
+        }),
+      );
+      await controller.reviewWorkLocation(admin, next.id, {
+        status: "Approved",
+        comment: "Address verified",
+      });
+      await assert.rejects(
+        () =>
+          controller.reviewWorkLocation(admin, next.id, {
+            status: "Rejected",
+            comment: "Already reviewed",
+          }),
+        /already been reviewed/,
+      );
+      check((await controller.workLocationRequests(admin, {})).total, 0);
+      const clock = await controller.clockIn(remoteRequest, remotePosition());
+      await assert.rejects(
+        () =>
+          controller.clockOut(remoteRequest, clock.id, {
+            ...remotePosition(),
+            latitude: 6.6,
+          }),
+        /within 100 metres/,
+      );
+      await controller.clockOut(
+        { ...remoteRequest, ip: "192.0.2.11" },
+        clock.id,
+        remotePosition(),
+      );
+      await controller.clockOut(
+        { ...remoteRequest, ip: "192.0.2.12" },
+        clock.id,
+        remotePosition(),
+      );
+      const evidence = await controller.evidence(admin, clock.id);
+      check(evidence.clockInEvent.details, {
+        approvedAddress: workLocation.address,
+        latitude: workLocation.latitude,
+        longitude: workLocation.longitude,
+        ip: "192.0.2.10",
+        userAgent: remoteRequest.headers["user-agent"],
+      });
+      check(evidence.clockOutEvent.details.ip, "192.0.2.11");
+      check(evidence.locationVerification.clockOut.kind, "Remote");
+      await assert.rejects(() => controller.evidence(remoteRequest, clock.id));
+      return clock.id;
+    },
+  );
+  await tenantContext.run({ organizationId: randomUUID() }, async () => {
+    await assert.rejects(() =>
+      attendanceController.evidence({ actor }, evidenceId),
+    );
+    check(
+      (await attendanceController.workLocationRequests({ actor }, {})).total,
+      0,
+    );
+  });
+  const locationRequests = await sys.workLocationRequest.findMany({
+    where: { employeeId: remote.id },
+    select: { id: true },
+  });
+  await sys.audit.deleteMany({
+    where: {
+      entityId: { in: [evidenceId, ...locationRequests.map(({ id }) => id)] },
+    },
+  });
+  await sys.attendance.delete({ where: { id: evidenceId } });
+  await sys.employee.delete({ where: { id: remote.id } });
   const ontime = await employee("On time");
   await session(ontime, "2026-11-18T09:00Z", "2026-11-18T17:00Z", "Present");
   check((await summary(ontime)).status, "Present");
@@ -259,7 +399,7 @@ try {
       organizationId: org,
       userId: actor.id,
       employeeId: people[0].id,
-      role: "OWNER",
+      role: "EMPLOYEE",
     },
   });
   await sys.attendance.createMany({

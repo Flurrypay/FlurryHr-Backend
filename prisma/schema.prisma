@@ -79,6 +79,7 @@ model Holiday {
   @@unique([organizationId, date])
 }
 model Employee {
+  workLocationRequests WorkLocationRequest[]
  faceEnrollments FaceEnrollment[]
  faceChecks FaceCheck[]
   remoteWorkLocation Json?
@@ -293,6 +294,7 @@ model Announcement {
   createdAt DateTime @default(now())
 }
 model Audit {
+  @@index([organizationId, entityId, action], map: "Audit_attendance_evidence_idx")
   organizationId String @default(dbgenerated("current_setting('app.organization_id', true)"))
   organization Organization @relation(fields: [organizationId], references: [id])
   @@index([organizationId])
@@ -307,6 +309,7 @@ model Audit {
 }
 
 model Organization {
+ workLocationRequests WorkLocationRequest[]
  biometricAttendanceRequired Boolean @default(false)
  faceEnrollments FaceEnrollment[]
  faceChecks FaceCheck[]
@@ -351,6 +354,21 @@ model Organization {
  assetHistory AssetHistory[]
  reviews PerformanceReview[]
  @@index([status, createdAt])
+}
+model WorkLocationRequest {
+  id String @id @default(uuid())
+  organizationId String @default(dbgenerated("current_setting('app.organization_id', true)"))
+  organization Organization @relation(fields: [organizationId], references: [id])
+  employeeId String
+  employee Employee @relation(fields: [employeeId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  location Json
+  status String @default("Pending")
+  comment String?
+  reviewedBy String?
+  reviewedAt DateTime?
+  createdAt DateTime @default(now())
+  @@index([organizationId, status, createdAt, id])
+  @@index([organizationId, employeeId, createdAt, id])
 }
 model Membership {
  id String @id @default(uuid())

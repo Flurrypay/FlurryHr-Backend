@@ -300,11 +300,11 @@ export class CompanyController {
   async invite(@Req() req: AuthRequest, @Body() dto: InviteDto) {
     permit(req.actor, ADMIN);
     if (
-      dto.workArrangement === "Remote" &&
+      dto.remoteWorkLocation != null &&
       !locationValue(dto.remoteWorkLocation)
     )
       throw new BadRequestException(
-        "Provide the approved remote work location before inviting a remote employee",
+        "Provide a valid work address and coordinates",
       );
     if (
       dto.role === "COMPANY_ADMIN" &&

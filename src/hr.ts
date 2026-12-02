@@ -294,11 +294,11 @@ export class HrController {
   async createEmployee(@Req() req: AuthRequest, @Body() dto: D.EmployeeDto) {
     permit(req.actor, ADMIN);
     if (
-      dto.workArrangement === "Remote" &&
+      dto.remoteWorkLocation != null &&
       !locationValue(dto.remoteWorkLocation)
     )
       throw new BadRequestException(
-        "Provide the approved remote work location for this employee",
+        "Provide a valid work address and coordinates",
       );
     const { initialPassword, ...data } = dto;
     return this.db.$transaction(async (tx) => {
@@ -341,15 +341,11 @@ export class HrController {
     return this.db.$transaction(async (tx) => {
       const existing = await tx.employee.findUniqueOrThrow({ where: { id } });
       if (
-        dto.workArrangement === "Remote" &&
-        !locationValue(
-          dto.remoteWorkLocation !== undefined
-            ? dto.remoteWorkLocation
-            : existing.remoteWorkLocation,
-        )
+        dto.remoteWorkLocation != null &&
+        !locationValue(dto.remoteWorkLocation)
       )
         throw new BadRequestException(
-          "Provide the approved remote work location for this employee",
+          "Provide a valid work address and coordinates",
         );
       if (dto.managerId) {
         let cursor: string | null = dto.managerId;
@@ -1320,7 +1316,9 @@ export class HrController {
           },
         })
       : [];
-    const authors = new Map(memberships.map((member) => [member.userId, member]));
+    const authors = new Map(
+      memberships.map((member) => [member.userId, member]),
+    );
     return {
       ...history,
       items: history.items.map((event) => {
