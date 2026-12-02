@@ -1282,12 +1282,11 @@ export class HrController {
     @Param("id") id: string,
     @Query() q: Record<string, string> = {},
   ) {
-    if (
-      !(await this.db.task.findFirst({
-        where: { id, employee: this.scope(req.actor) },
-      }))
-    )
-      throw new NotFoundException();
+    const task = await this.db.task.findFirst({
+      where: { id, employee: this.scope(req.actor) },
+      select: { employee: { select: { managerId: true } } },
+    });
+    if (!task) throw new NotFoundException();
     const history = await paged(
       this.db.taskEvent,
       {
@@ -1296,22 +1295,22 @@ export class HrController {
       },
       q,
     );
-    const legacyActorIds = [
-      ...new Set(
-        history.items
-          .filter((event) => !event.actorRole)
-          .map((event) => event.actorId),
-      ),
-    ];
+    const actorIds = [...new Set(history.items.map((event) => event.actorId))];
     const organizationId = companyId(req.actor);
-    const memberships = legacyActorIds.length
+    const memberships = actorIds.length
       ? await this.db.membership.findMany({
-          where: { organizationId, userId: { in: legacyActorIds } },
+          where: { organizationId, userId: { in: actorIds } },
           select: {
             userId: true,
             role: true,
             employee: {
-              select: { organizationId: true, firstName: true, lastName: true },
+              select: {
+                id: true,
+                organizationId: true,
+                firstName: true,
+                lastName: true,
+                jobTitle: true,
+              },
             },
           },
         })
@@ -1322,16 +1321,22 @@ export class HrController {
     return {
       ...history,
       items: history.items.map((event) => {
-        if (event.actorRole) return event;
         const member = authors.get(event.actorId);
-        const employee = member?.employee;
+        const employee =
+          member?.employee?.organizationId === organizationId
+            ? member.employee
+            : null;
         return {
           ...event,
-          actorRole: member?.role ?? null,
+          actorRole: event.actorRole ?? member?.role ?? null,
           actorName:
-            employee && employee.organizationId === organizationId
+            event.actorName ||
+            (employee
               ? `${employee.firstName} ${employee.lastName}`.trim() || null
-              : null,
+              : null),
+          actorJobTitle: employee?.jobTitle.trim() || null,
+          actorIsReportingManager:
+            !!employee && employee.id === task.employee.managerId,
         };
       }),
     };
